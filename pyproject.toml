@@ -1,6 +1,6 @@
 [project]
 name = "rolvi"
-version = "0.4.0b1"
+version = "0.4.0b2"
 description = "MCP server that compares job offers side by side using public data: take home pay, living costs, commute, moving, market pay."
 readme = "README.md"
 license = { text = "MIT" }

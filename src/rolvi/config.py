@@ -31,7 +31,7 @@ SOURCES = {
     "bls_ce": ("BLS Consumer Expenditure Survey", "https://www.bls.gov/cex/"),
     "census_zip": ("Census ZIP (ZCTA) Gazetteer", "https://www.census.gov/geographies/reference-files/time-series/geo/gazetteer-files.html"),
     "warn": ("Big Local News WARN Act notices (Apache 2.0)", "https://github.com/biglocalnews/warn-github-flow"),
-    "estimate": ("Rolvi estimate (method in README)", "https://github.com/Venkatanarayanamallineni/rolvi#how-the-numbers-work"),
+    "estimate": ("Rolvi estimate (method in README)", "https://github.com/thetinichaos/rolvi#how-the-numbers-work"),
 }
 
 US_STATES = ["AL", "AK", "AZ", "AR", "CA", "CO", "CT", "DE", "DC", "FL", "GA", "HI", "ID", "IL", "IN", "IA", "KS",
@@ -39,7 +39,7 @@ US_STATES = ["AL", "AK", "AZ", "AR", "CA", "CO", "CT", "DE", "DC", "FL", "GA", "
              "ND", "OH", "OK", "OR", "PA", "RI", "SC", "SD", "TN", "TX", "UT", "VT", "VA", "WA", "WV", "WI", "WY"]
 
 # Public repo that hosts the data Release (tag "data")
-DATA_REPO = "Venkatanarayanamallineni/rolvi"
+DATA_REPO = "thetinichaos/rolvi"
 
 # Editable values: key -> (default, kind, source key, description)
 # kind: "rate" (0 to 1), "rates" (list of 0 to 1), "money" (>= 0), "number" (>= 0)

@@ -31,7 +31,7 @@ Save any comparison or report as **Markdown** (Notepad, Obsidian, OneNote, Notio
 
 ### Claude Desktop (easiest, no setup)
 
-1. Download **[rolvi.mcpb](https://github.com/Venkatanarayanamallineni/rolvi/releases/latest/download/rolvi.mcpb)**
+1. Download **[rolvi.mcpb](https://github.com/thetinichaos/rolvi/releases/latest/download/rolvi.mcpb)**
 2. Open **Claude Desktop** → click your name (bottom left) → **Settings** → **Extensions**
 3. Drag `rolvi.mcpb` into that window (or use **Advanced settings → Install Extension…** and pick the file)
 4. Click **Install**
@@ -60,7 +60,7 @@ Close and reopen the terminal after.
     "rolvi": {
       "type": "stdio",
       "command": "uvx",
-      "args": ["--from", "git+https://github.com/Venkatanarayanamallineni/rolvi", "rolvi"]
+      "args": ["--from", "git+https://github.com/thetinichaos/rolvi", "rolvi"]
     }
   }
 }
@@ -73,7 +73,7 @@ Close and reopen the terminal after.
   "mcpServers": {
     "rolvi": {
       "command": "uvx",
-      "args": ["--from", "git+https://github.com/Venkatanarayanamallineni/rolvi", "rolvi"]
+      "args": ["--from", "git+https://github.com/thetinichaos/rolvi", "rolvi"]
     }
   }
 }
@@ -82,7 +82,7 @@ Close and reopen the terminal after.
 **Claude Code:**
 
 ```
-claude mcp add rolvi -- uvx --from git+https://github.com/Venkatanarayanamallineni/rolvi rolvi
+claude mcp add rolvi -- uvx --from git+https://github.com/thetinichaos/rolvi rolvi
 ```
 
 **Step 3.** Restart the app and ask your question.
@@ -93,12 +93,12 @@ claude mcp add rolvi -- uvx --from git+https://github.com/Venkatanarayanamalline
 
 **New version of the app:**
 
-- Claude Desktop: download the new [rolvi.mcpb](https://github.com/Venkatanarayanamallineni/rolvi/releases/latest/download/rolvi.mcpb) and install it the same way (Settings → Extensions). Your saved jobs and settings stay.
-- Other apps: run this once, then restart the app: `uvx --refresh --from git+https://github.com/Venkatanarayanamallineni/rolvi rolvi download-data`
+- Claude Desktop: download the new [rolvi.mcpb](https://github.com/thetinichaos/rolvi/releases/latest/download/rolvi.mcpb) and install it the same way (Settings → Extensions). Your saved jobs and settings stay.
+- Other apps: run this once, then restart the app: `uvx --refresh --from git+https://github.com/thetinichaos/rolvi rolvi download-data`
 
 Your saved jobs and settings live in `~/.rolvi` on your computer. Updates never delete them.
 
-What changed in each version: see [Releases](https://github.com/Venkatanarayanamallineni/rolvi/releases).
+What changed in each version: see [Releases](https://github.com/thetinichaos/rolvi/releases).
 
 ## Data
 
