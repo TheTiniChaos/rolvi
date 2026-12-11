@@ -29,16 +29,17 @@ Save any comparison or report as **Markdown** (Notepad, Obsidian, OneNote, Notio
 
 ## Install
 
-### Claude Desktop: one click (easiest)
+### Claude Desktop (easiest, no setup)
 
 1. Download **[rolvi.mcpb](https://github.com/Venkatanarayanamallineni/rolvi/releases/latest/download/rolvi.mcpb)**
-2. Double-click the file. Claude Desktop opens it.
-3. Click **Install**.
-4. Start a new chat and ask: "Compare a $80,000 offer in Chicago with a $70,000 offer in Des Moines. I live in 50309."
+2. Open **Claude Desktop** → click your name (bottom left) → **Settings** → **Extensions**
+3. Drag `rolvi.mcpb` into that window (or use **Advanced settings → Install Extension…** and pick the file)
+4. Click **Install**
+5. Start a new chat and ask: "Compare $80,000 in Chicago vs $70,000 in Des Moines, I live in 50014"
 
-No Python, no config file. Claude Desktop sets everything up. The first start takes a minute while it downloads Rolvi's data.
+No Python, no config file. The first answer may say the data is still downloading: ask again after a minute.
 
-If double-click does not open Claude Desktop: open Claude Desktop, go to **Settings > Extensions**, and drag the file into that window.
+Don't see **Extensions** in Settings? Update Claude Desktop first.
 
 ### Other apps (VS Code, Cursor, Claude Code, Gemini CLI)
 
@@ -92,7 +93,7 @@ claude mcp add rolvi -- uvx --from git+https://github.com/Venkatanarayanamalline
 
 **New version of the app:**
 
-- Claude Desktop: download the new [rolvi.mcpb](https://github.com/Venkatanarayanamallineni/rolvi/releases/latest/download/rolvi.mcpb) and double-click it. Your saved jobs and settings stay.
+- Claude Desktop: download the new [rolvi.mcpb](https://github.com/Venkatanarayanamallineni/rolvi/releases/latest/download/rolvi.mcpb) and install it the same way (Settings → Extensions). Your saved jobs and settings stay.
 - Other apps: run this once, then restart the app: `uvx --refresh --from git+https://github.com/Venkatanarayanamallineni/rolvi rolvi download-data`
 
 Your saved jobs and settings live in `~/.rolvi` on your computer. Updates never delete them.
