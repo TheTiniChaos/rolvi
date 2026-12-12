@@ -13,7 +13,7 @@ from pathlib import Path
 from . import config as C
 from . import engine
 from . import settings as S
-from .export import SAMPLE_WARNING, default_folder, safe_folder, write_file
+from .export import SAMPLE_WARNING, default_folder, safe_folder, unique_path, write_file
 
 DEMO_NOTE = ("These numbers use DEMO data (not real). Say so to the user before showing any numbers. "
              "Real data downloads on start; the user can also run: rolvi download-data")
@@ -149,13 +149,13 @@ def _money_math(conn, row: dict, home_zip: str, s: dict) -> None:
     posted = [v for v in (row["posted_min"], row["posted_max"]) if v]
     if posted:
         mid = sum(posted) / len(posted)
-        row["take_home_posted"] = engine.take_home(mid, live["state"], 0, s, conn)["take_home_yearly"]
+        row["take_home_posted"] = engine.take_home(mid, live["state"], 0, s, conn, live_zip, row["office_zip"], days)["take_home_yearly"]
         if yearly_cost is not None:
             row["left_over_y1_posted"] = round(row["take_home_posted"] - yearly_cost)
 
     if row["title"]:
         st = row["state"] or live["state"]
-        mp = engine.market_pay(conn, row["title"], st, row["city"])
+        mp = engine.market_pay(conn, row["title"], st, row["city"], row.get("office_zip"))
         if mp.get("records"):
             row.update(market_median=mp["median"], market_scope=mp["scope"], market_records=mp["records"])
             notes = []
@@ -164,7 +164,8 @@ def _money_math(conn, row: dict, home_zip: str, s: dict) -> None:
             if mp["matched_as"] != (row["title"] or "").lower():
                 notes.append(f"matched as {mp['matched_as']}")
             row["market_note"] = "; ".join(notes) or None
-            row["take_home_market"] = engine.take_home(mp["median"], live["state"], 0, s, conn)["take_home_yearly"]
+            row["take_home_market"] = engine.take_home(mp["median"], live["state"], 0, s, conn, live_zip, row["office_zip"],
+                                                      days)["take_home_yearly"]
             if yearly_cost is not None:
                 row["left_over_y1_market"] = round(row["take_home_market"] - yearly_cost)
 
@@ -218,13 +219,13 @@ def _next_step(mode: str) -> str:
 
 
 def log_application(conn, company: str, title: str | None = None, office_zip: str | None = None,
-                    work_mode: str = "onsite", office_days: float | None = None,
+                    work_mode: str | None = None, office_days: float | str | None = None,
                     posted_min: float | None = None, posted_max: float | None = None,
                     link: str | None = None, date_applied: str | None = None,
                     status: str = "Applied", notes: str | None = None,
                     home_zip: str | None = None, city: str | None = None,
                     country: str | None = None, currency: str | None = None,
-                    monthly_costs: float | None = None) -> dict:
+                    monthly_costs: float | None = None, note_by: str = "me") -> dict:
     ensure(conn)
     s, _ = S.resolve()
     prefs = S.prefs()
@@ -241,11 +242,23 @@ def log_application(conn, company: str, title: str | None = None, office_zip: st
     if code == "US" and not home:
         raise ValueError("Home ZIP not set. Run set_preferences home_zip <your ZIP> once, "
                          "or pass home_zip.")
-    work_mode = (work_mode or "onsite").lower()
+    assumed = None
+    kind = engine.parse_office_days(office_days)
+    if kind[0] == "range":            # the post says e.g. 2-3 days: plan with the low end, say so
+        office_days, assumed = kind[1], f"Post says {kind[1]:g}-{kind[2]:g} office days; used {kind[1]:g}."
+    elif kind[0] == "fixed":
+        office_days = kind[1]
+    else:
+        office_days = None
+    if not work_mode:
+        work_mode = "remote" if office_days == 0 else "onsite" if office_days == 5 else "hybrid"
+    work_mode = work_mode.lower()
     if work_mode not in WORK_MODES:
         raise ValueError(f"work_mode must be one of: {', '.join(WORK_MODES)}")
     if office_days is None:
-        office_days = {"onsite": 5, "hybrid": 2, "remote": 0}[work_mode]
+        office_days = {"onsite": 5, "hybrid": engine.ASSUMED_OFFICE_DAYS, "remote": 0}[work_mode]
+        if work_mode == "hybrid":
+            assumed = f"Office days not given: assumed {engine.ASSUMED_OFFICE_DAYS} a week."
     if posted_min and posted_max and posted_min > posted_max:
         posted_min, posted_max = posted_max, posted_min
     if date_applied:
@@ -260,7 +273,8 @@ def log_application(conn, company: str, title: str | None = None, office_zip: st
                office_zip=office_zip, home_zip=home if code == "US" else None, work_mode=work_mode, office_days=office_days, link=link,
                posted_min=posted_min, posted_max=posted_max,
                pay_source="posted" if (posted_min or posted_max) else "not listed",
-               status=_check_status(status), status_date=_today(), notes=notes)
+               status=_check_status(status), status_date=_today(),
+               notes=note_line(notes, note_by) if notes and str(notes).strip() else None)
     if office_zip:
         try:
             z = engine.zip_info(conn, office_zip)
@@ -288,7 +302,9 @@ def log_application(conn, company: str, title: str | None = None, office_zip: st
         "logged": saved,
         "report_mode": prefs["report_mode"],
         "data_warning": DEMO_NOTE if sample else None,
-        "next_step": (DEMO_NOTE + " " if sample else "") + _next_step(prefs["report_mode"])
+        "assumptions": assumed,
+        "next_step": (DEMO_NOTE + " " if sample else "") + (f"Tell the user: {assumed} " if assumed else "")
+        + _next_step(prefs["report_mode"])
                      + (" " + LOW_DATA_NOTE if prefs["report_mode"] == "per_job" else ""),
         "notes": ("Posted pay columns are empty when the job post has no salary; market estimate "
                   "columns are separate. Money is in the job's own currency. " + C.DISCLAIMER),
@@ -303,6 +319,28 @@ def get(conn, app_id: int) -> dict:
     return {k: r[k] for k in COLUMNS}
 
 
+def note_line(text: str, by: str = "me") -> str:
+    """One dated note. Notes written by the AI on its own start with 'AI:' so the user can tell."""
+    text = " ".join(str(text).split())
+    if not text:
+        raise ValueError("The note is empty.")
+    if by not in ("me", "ai"):
+        raise ValueError("by must be 'me' or 'ai'")
+    return f"{_today()}: {'AI: ' if by == 'ai' else ''}{text}"
+
+
+def add_note(conn, app_id: int, text: str, by: str = "me") -> dict:
+    """Add a dated note to a job. Notes are only ever added, never replaced."""
+    current = get(conn, app_id)
+    line = note_line(text, by)
+    notes = f"{current['notes']}\n{line}" if current.get("notes") else line
+    conn.execute("UPDATE applications SET notes=? WHERE id=?", (notes, app_id))
+    conn.commit()
+    return {"added": line, "notes": notes, "id": app_id,
+            "next_step": "Tell the user the note was added to "
+                         f"{current['company']}{' - ' + current['title'] if current.get('title') else ''}."}
+
+
 def update_application(conn, app_id: int, status: str | None = None, notes: str | None = None,
                        posted_min: float | None = None, posted_max: float | None = None,
                        link: str | None = None) -> dict:
@@ -311,8 +349,9 @@ def update_application(conn, app_id: int, status: str | None = None, notes: str 
     if status:
         changes["status"] = _check_status(status)
         changes["status_date"] = _today()
-    if notes is not None:
-        changes["notes"] = notes
+    if notes:  # added as a new dated line, never replacing earlier notes
+        line = note_line(notes)
+        changes["notes"] = f"{current['notes']}\n{line}" if current.get("notes") else line
     if link is not None:
         changes["link"] = link
     if posted_min is not None or posted_max is not None:
@@ -441,7 +480,7 @@ def money(v, cur) -> str:
     return f"${v:,.0f}" if (cur or "USD") == "USD" else f"{cur} {v:,.0f}"
 
 
-def report_markdown(rep: dict) -> str:
+def report_markdown(rep: dict, include_notes: bool = True) -> str:
     lines = [f"# Applications report: {rep['date']}", ""]
     if rep["sample_data"]:
         lines += [SAMPLE_WARNING, ""]
@@ -454,6 +493,8 @@ def report_markdown(rep: dict) -> str:
         head.append("H-1B (latest yr)")
     if rep["show_layoffs"]:
         head.append("Layoff notices")
+    if include_notes:
+        head.append("Notes")
     lines += ["| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
     for i, j in enumerate(rep["jobs"], 1):
         cur = j.get("currency") or "USD"
@@ -481,14 +522,17 @@ def report_markdown(rep: dict) -> str:
         if rep["show_layoffs"]:
             cells.append(str(j["layoff_notices"]) if j["layoff_notices"] is not None
                          else (j["layoff_matched"] or "not tracked"))
+        if include_notes:
+            cells.append((j.get("notes") or "-").replace("\n", "<br>").replace("|", "/"))
         lines.append("| " + " | ".join(cells) + " |")
     lines += ["", f"_{rep['notes']}_", ""]
     return "\n".join(lines)
 
 
-def rows_csv(rows: list[dict]) -> str:
+def rows_csv(rows: list[dict], include_notes: bool = True) -> str:
     buf = io.StringIO()
-    w = csv.DictWriter(buf, fieldnames=COLUMNS, extrasaction="ignore")
+    cols = COLUMNS if include_notes else [c for c in COLUMNS if c != "notes"]
+    w = csv.DictWriter(buf, fieldnames=cols, extrasaction="ignore")
     w.writeheader()
     w.writerows(rows)
     return buf.getvalue()
@@ -497,28 +541,28 @@ def rows_csv(rows: list[dict]) -> str:
 def save_text(content: str, name: str, fmt: str, folder: str | None) -> dict:
     out = safe_folder(folder)
     out.mkdir(parents=True, exist_ok=True)
-    path = out / f"{name}_{datetime.now():%Y%m%d_%H%M%S}.{fmt}"
+    path = unique_path(out / f"{name}_{datetime.now():%Y%m%d_%H%M%S}.{fmt}")
     write_file(path, content)
     return {"saved_to": str(path), "format": fmt,
             "next_step": f"Tell the user the file was saved to this full path: {path}"}
 
 
-def export_daily(conn, day: str | None, fmt: str, folder: str | None) -> dict:
+def export_daily(conn, day: str | None, fmt: str, folder: str | None, include_notes: bool = True) -> dict:
     fmt = fmt.lower().lstrip(".")
     if fmt not in ("md", "csv"):
         raise ValueError("Format must be 'md' or 'csv'")
     rep = daily_report(conn, day)
-    content = report_markdown(rep) if fmt == "md" else rows_csv(rep["jobs"])
+    content = report_markdown(rep, include_notes) if fmt == "md" else rows_csv(rep["jobs"], include_notes)
     return {**save_text(content, f"rolvi_daily_{rep['date']}", fmt, folder), "content": content}
 
 
-def export_all(conn, fmt: str = "csv", folder: str | None = None) -> dict:
+def export_all(conn, fmt: str = "csv", folder: str | None = None, include_notes: bool = True) -> dict:
     fmt = fmt.lower().lstrip(".")
     if fmt not in ("md", "csv"):
         raise ValueError("Format must be 'md' or 'csv'")
     rows = list_applications(conn)["applications"]
     if fmt == "csv":
-        content = rows_csv(rows)
+        content = rows_csv(rows, include_notes)
     else:
         jobs = [{**r, "left_over_y1": _basis(r)[0], "left_over_basis": _basis(r)[1]} for r in rows]
         target = sort_jobs(conn, jobs)
@@ -526,8 +570,9 @@ def export_all(conn, fmt: str = "csv", folder: str | None = None) -> dict:
                "with_posted_pay": sum(1 for r in rows if r["pay_source"] == "posted"),
                "show_visa": S.prefs()["track_visa"], "show_layoffs": S.prefs()["track_layoffs"],
                "sample_data": any(r["data_version"] == "sample" for r in rows), "notes": C.DISCLAIMER}
-        content = report_markdown(rep)
-    return {**save_text(content, "rolvi_tracker", fmt, folder), "rows": len(rows)}
+        content = report_markdown(rep, include_notes)
+    return {**save_text(content, "rolvi_tracker", fmt, folder), "rows": len(rows),
+            "notes_included": include_notes}
 
 
 def clear_applications(conn, confirm: bool = False) -> dict:

@@ -12,11 +12,11 @@ Rolvi works out, for each offer:
 
 - Pay after federal, state and FICA taxes
 - Rent, food, utilities, transport and healthcare where you would live
-- Commute cost for your office days
+- Commute cost for your office days, and the tipping point where a closer job starts to win
 - Additional moving cost (estimate), if the office is far
 - Money left over for year 1, year 2 (or any number of years), with inflation
 - When a move pays for itself
-- How the offer compares to market pay for that title and city
+- How the offer compares to market pay for that title: the city if it has 10+ filings, else its metro area (Des Moines + West Des Moines + Ankeny...), else the state. One number, and it says which area
 - A source link for every number
 
 Only when you ask: visa filing facts and layoff history for a company. Rolvi never scores or rates companies.
@@ -25,7 +25,7 @@ Only when you ask: visa filing facts and layoff history for a company. Rolvi nev
 
 Save any comparison or report as **Markdown** (Notepad, Obsidian, OneNote, Notion) or **CSV** (Excel, Google Sheets).
 
-> **Status: beta.** Covers every US ZIP, taxes for all 50 states + DC, real market pay, visa and layoff facts.
+> **Status: v0.5.0.** Covers every US ZIP, federal and state taxes for all 50 states + DC plus big city and county taxes, official living costs, market pay by city or metro area, visa and layoff facts.
 
 ## Install
 
@@ -112,22 +112,23 @@ What changed in each version: see [Releases](https://github.com/thetinichaos/rol
 | --- | --- |
 | `compare_offers` | Full side by side of 2+ offers, money left per year, payback month |
 | `export_comparison` | Save the last comparison as `.md` or `.csv` (default folder `Documents/Rolvi`) |
-| `take_home` | Pay after taxes, any US state (one overall tax number) |
+| `take_home` | Pay after taxes, any US state, plus city and county taxes when you give ZIPs (one overall tax number) |
 | `living_costs` | Monthly costs for a ZIP |
 | `commute_cost` | Yearly commute miles and cost |
 | `moving_cost` | Additional moving cost estimate |
-| `market_pay` | 25th, median, 75th percentile pay for a title |
+| `market_pay` | 25th, median, 75th percentile pay for a title (city, metro or state) |
 | `visa_filings` | H-1B approvals and denials by fiscal year, US only (only when asked) |
 | `layoff_history` | WARN layoff notices (only when asked) |
 | `log_application` | Log a job you applied to, with the money math |
 | `update_application` | Change status (Saved, Applied, Screening, Interview, Offer, Rejected, Withdrawn), notes, pay |
 | `list_applications` | All logged jobs, filter by status or date |
 | `daily_report` | Today's jobs side by side, sorted by money left; can save md/csv |
-| `export_applications` | Full tracker as csv (Excel, Tableau) or md |
+| `export_applications` | Full tracker as csv (Excel, Tableau) or md. Set include_notes to false to leave notes (and contacts' names) out when sharing |
+| `add_note` | Add a dated note to a job: contacts, referrals, recruiter calls. Notes are only added, never overwritten. Notes the AI adds on its own start with "AI:" |
 | `clear_applications` | Delete all logged jobs to start fresh (asks to confirm first) |
 | `show_settings` | Every value you can change, its default and source |
 | `update_setting` | Save your own value (used from then on), plain text, no quotes |
-| `set_preferences` | Report mode, home ZIP, visa and layoff tracking in one place |
+| `set_preferences` | Report mode, home ZIP, visa and layoff tracking, and who may add job notes (you only, or the AI too) |
 | `reset_settings` | Go back to defaults |
 | `update_data` | Download the newest data now (it also updates weekly by itself) |
 
@@ -176,17 +177,17 @@ Any answer using changed values says so at the top, so numbers are never mistake
 
 ## How the numbers work
 
-- **Taxes:** 2026 IRS brackets, single filer, standard deduction, plus 2026 state income tax for all 50 states + DC (brackets, standard deduction, exemption). Answers show one overall tax number. Local and city taxes and small tax credits are not included. You are taxed by the state you live in.
+- **Taxes:** 2027 IRS brackets and Social Security wage base, single filer, standard deduction, plus state income tax for all 50 states + DC (2027 rules where the state has published them, else 2026; each answer says which). Checked against official state sources in December 2026. Answers show one overall tax number. City and county taxes are added for NYC, Yonkers, Philadelphia, Columbus, Cleveland, Cincinnati, Toledo, Akron, Dayton, Detroit, Kansas City, St. Louis and every Maryland and Indiana county: where you live, plus the office city by office days (Philadelphia counts every day). Small tax credits are not included. You are taxed by the state you live in.
+- **Office days:** taken from the job post or from you (a number, or a range like 2-3). Not mentioned: Rolvi assumes 2 a week and shows the tipping point, the number of office days where the better offer changes (checked from 2 to 5).
 - **Commute:** ZIP to ZIP straight line x 1.2 road factor x 2 x office days x 48 weeks x IRS rate ($0.725/mile). Same ZIP counts as 10 miles each way.
 - **Far office (over 100 miles):** shows two plans, "move" (live near the office) and "travel" (keep your home).
 - **Moving:** miles x $1.50 + $500 fixed + 1 month security deposit.
-- **Living costs:** rent by ZIP; other costs are national averages x the metro price level.
+- **Living costs:** rent by ZIP. Food, utilities, transport and healthcare are national figures for one person x the metro price level: food = half the meals cooked at home (USDA Low-Cost plan) plus eating out (BLS, working singles); utilities, transport and healthcare from the BLS Consumer Expenditure Survey. Transport leaves out the commute, which has its own line. Bigger households scale these up.
 - **Payback:** months until the extra monthly money from a move covers the moving cost.
 
 ## Limits
 
-- Local taxes (NYC, Philadelphia, Ohio cities, Maryland counties...) are not included.
-- Food, utilities, transport and healthcare are rough national estimates until official figures are added.
+- Other local taxes are not included: smaller Ohio cities, Ohio school districts, Pennsylvania township taxes (about 1%), other Michigan cities. Cities matched by ZIP name are marked approx, since a ZIP can cross a city line.
 - Market pay comes from visa (LCA) filings, so it leans toward sponsored jobs and larger employers.
 - A visa filing does not mean a job is open now.
 - Distances are straight line x 1.2, so they can differ from map apps by 10 to 20%.
@@ -200,8 +201,11 @@ Any answer using changed values says so at the top, so numbers are never mistake
 |---|---|---|
 | H-1B sponsorship | [USCIS H-1B Employer Data Hub](https://www.uscis.gov/tools/reports-and-studies/h-1b-employer-data-hub) | FY2016+, US government work |
 | Market pay | [DOL LCA disclosure data](https://www.dol.gov/agencies/eta/foreign-labor/performance) | FY2016+, last 3 years used for medians |
+| Metro areas | [Census metro and micro area delineations](https://www.census.gov/geographies/reference-files/time-series/demo/metro-micro/delineation-files.html) (public domain) | 2023 list, counties per area |
 | Layoffs | State WARN notices, combined and cleaned by [Big Local News](https://github.com/biglocalnews/warn-github-flow) (Stanford), Apache 2.0 | 43 states + DC; some states publish no dates, NY/CT history starts 2026 |
 | Rent | [HUD Small Area and county Fair Market Rents](https://www.huduser.gov/portal/datasets/fmr/smallarea/index.html) | FY2026 |
+| Food | [USDA Food Plans](https://www.fna.usda.gov/research/cnpp/usda-food-plans/cost-food-monthly-reports) (Low-Cost) and BLS eating-out spending | Oct 2026 plan, 2025 survey |
+| Utilities, transport, healthcare | [BLS Consumer Expenditure Survey](https://www.bls.gov/cex/) (one-person homes) | 2024 |
 | US price levels | [BEA Regional Price Parities](https://www.bea.gov/data/prices-inflation/regional-price-parities-state-and-metro-area) | State level |
 | ZIP codes | [GeoNames](https://www.geonames.org/) postal codes | **CC BY: data from GeoNames (www.geonames.org)** |
 | Country price levels | [World Bank](https://data.worldbank.org/indicator/PA.NUS.PPPC.RF) | **CC BY 4.0: source World Bank** |

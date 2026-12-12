@@ -33,7 +33,10 @@ mcp = MCPServer(
         "If market pay is marked LOW DATA, say it is based on very few records. "
         "Jobs outside the US: show salary and costs in their own currency; taxes and visa data are US only. "
         "Reports are sorted by status (Offer first), then salary. "
-        "Taxes: show one overall tax number (total_tax); local taxes are not included. "
+        "Taxes: show one overall tax number (total_tax); it includes city and county taxes for the big ones "
+        "(NYC, Yonkers, Philadelphia, 6 Ohio cities, Detroit, KC, St. Louis, every MD and IN county). "
+        "Job notes: add one with add_note when the user asks. Only if preferences notes_by is 'ai' may you "
+        "also add a short factual note on your own (by='ai'), never a score or a rating. "
         f"{C.DISCLAIMER}"
     ),
 )
@@ -46,9 +49,10 @@ State = Literal["AL", "AK", "AZ", "AR", "CA", "CO", "CT", "DE", "DC", "FL", "GA"
                 "IA", "KS", "KY", "LA", "ME", "MD", "MA", "MI", "MN", "MS", "MO", "MT", "NE", "NV", "NH",
                 "NJ", "NM", "NY", "NC", "ND", "OH", "OK", "OR", "PA", "RI", "SC", "SD", "TN", "TX", "UT",
                 "VT", "VA", "WA", "WV", "WI", "WY"]
-WorkMode = Literal["onsite", "hybrid", "remote"]
+WorkMode = Literal["not given", "onsite", "hybrid", "remote"]
 Status = Literal["Saved", "Applied", "Screening", "Interview", "Offer", "Rejected", "Withdrawn"]
 ReportMode = Literal["end_of_day", "per_job"]
+NotesBy = Literal["me", "ai"]
 SettingName = Literal[tuple(list(C.DEFAULTS) + list(C.PREFS))]
 # Plain text box: numbers, lists or words, no JSON quotes needed.
 TextValue = Annotated[str, BeforeValidator(lambda v: v if isinstance(v, str) else json.dumps(v))]
@@ -103,7 +107,10 @@ class Offer(BaseModel):
     company: str = Field(description="Company name")
     salary: float = Field(description="Yearly base salary in dollars")
     office_zip: str | int = Field(description="5 digit ZIP of the office")
-    office_days: float = Field(5, description="Days in office per week (0 for fully remote)")
+    office_days: float | str | None = Field(
+        None, description="Days in office per week as the post or user says: a number (3), a range ('2-3'), "
+                          "0 for fully remote. Leave empty if not mentioned: Rolvi assumes 2 and shows the "
+                          "tipping point from 2 to 5 days.")
     title: str | None = Field(None, description="Job title, used for market pay")
     raise_pct: float = Field(0.0, description="Optional yearly raise, e.g. 0.03 for 3%")
     other_income: float = Field(0.0, description="Optional other yearly income")
@@ -126,6 +133,8 @@ def compare_offers(
     """Compare 2+ job offers side by side: take home pay, living costs, commute, moving,
     money left over per year, payback month for a move, and offer vs market pay.
     If an office is over 100 miles away, shows both 'move' and 'travel' plans.
+    office_days_check: when office days are a range or unknown, money left over at each schedule and
+    the tipping point where the better offer changes. Show its one line first, then its small table.
     extras_monthly = user's own extra monthly costs (gym, misc). Defaults: 1 person, 2 years.
     overrides = one-time setting changes for this call only, e.g. {"inflation": 0.04}
     (see show_settings for names)."""
@@ -148,13 +157,18 @@ def export_comparison(format: Format = "md", folder: str | None = None) -> dict:
 
 @tool
 def take_home(salary: float, state: State, other_income: float = 0.0,
+              home_zip: str | int | None = None, office_zip: str | int | None = None,
+              office_days: float | None = None,
               overrides: dict[str, Any] | str | None = None) -> dict:
-    """Yearly and monthly pay after federal, state and FICA taxes (single filer), any US state.
-    Show the user total_tax (one overall number); local taxes are not included.
+    """Yearly and monthly pay after federal, state, local (city/county) and FICA taxes (single filer).
+    Show the user total_tax (one overall number). Local taxes need home_zip; office_zip and office_days
+    add the work-city tax (NYC, Philadelphia, Ohio cities, Detroit, KC, St. Louis, MD and IN counties).
     overrides = one-time setting changes, e.g. {"il_rate": 0.05}."""
     s, custom = S.resolve(_overrides(overrides))
     with db.connect() as conn:
-        result = engine.take_home(salary, state, other_income, s, conn)
+        result = engine.take_home(salary, state, other_income, s, conn,
+                                  _zip(home_zip) if home_zip else None,
+                                  _zip(office_zip) if office_zip else None, office_days)
     result["custom_values"] = custom or "none (all defaults)"
     return result
 
@@ -181,10 +195,11 @@ def moving_cost(from_zip: str | int, to_zip: str | int, household: int = 1) -> d
 
 
 @tool
-def market_pay(title: str, state: str, city: str | None = None) -> dict:
-    """Market pay (25th, median, 75th percentile) for a job title in a state or city."""
+def market_pay(title: str, state: str, city: str | None = None, zip_code: str | None = None) -> dict:
+    """Market pay (25th, median, 75th percentile) for a job title. One number from the narrowest area
+    with enough filings: the city (10+), else its metro area, else the state. `scope` says which."""
     with db.connect() as conn:
-        return engine.market_pay(conn, title, state, city)
+        return engine.market_pay(conn, title, state, city, _zip(zip_code) if zip_code else None)
 
 
 @tool
@@ -221,17 +236,19 @@ def update_setting(setting: SettingName, value: TextValue) -> dict:
 
 @tool
 def set_preferences(report_mode: ReportMode | None = None, home_zip: str | int | None = None,
-                    track_visa: bool | None = None, track_layoffs: bool | None = None) -> dict:
+                    track_visa: bool | None = None, track_layoffs: bool | None = None,
+                    notes_by: NotesBy | None = None) -> dict:
     """Set tracker preferences. Only the ones given are changed.
-    report_mode: end_of_day (report when asked) or per_job (report after each job)."""
+    report_mode: end_of_day (report when asked) or per_job (report after each job).
+    notes_by: me (AI adds job notes only when asked) or ai (AI may add short notes itself)."""
     changed = {}
     for key, val in (("report_mode", report_mode), ("home_zip", home_zip),
-                     ("track_visa", track_visa), ("track_layoffs", track_layoffs)):
+                     ("track_visa", track_visa), ("track_layoffs", track_layoffs), ("notes_by", notes_by)):
         if val is not None and val != "":
             S.save(key, val)
             changed[key] = S.load_saved()[key]
     if not changed:
-        raise ValueError("Nothing to change. Give report_mode, home_zip, track_visa or track_layoffs.")
+        raise ValueError("Nothing to change. Give report_mode, home_zip, track_visa, track_layoffs or notes_by.")
     return {"changed": changed, "preferences": S.prefs()}
 
 
@@ -248,8 +265,8 @@ def log_application(
     company: str,
     title: str | None = None,
     office_zip: str | int | None = None,
-    work_mode: WorkMode = "onsite",
-    office_days: float | None = None,
+    work_mode: WorkMode = "not given",
+    office_days: float | str | None = None,
     posted_min: float | None = None,
     posted_max: float | None = None,
     link: str | None = None,
@@ -268,11 +285,12 @@ def log_application(
     local currency, no taxes. currency: only if the post uses a different one. monthly_costs: the
     user's own monthly living costs (overrides the estimate). posted_min/max: ONLY the salary
     written in the post, in its currency; leave empty if not listed (never guess).
+    office_days: as the post says (3, or a range like '2-3'); leave empty if not mentioned (assumed 2).
     Status: Saved, Applied, Screening, Interview, Offer, Rejected, Withdrawn. Follow next_step."""
     with db.connect() as conn:
         return tracker.log_application(
             conn, company, title, _zip(office_zip) if office_zip not in (None, "") else None,
-            work_mode, office_days, posted_min, posted_max, link, date_applied, status, notes,
+            None if work_mode == "not given" else work_mode, office_days, posted_min, posted_max, link, date_applied, status, notes,
             _zip(home_zip) if home_zip not in (None, "") else None, city, country, currency,
             monthly_costs)
 
@@ -282,9 +300,20 @@ def update_application(app_id: int, status: Status | None = None, notes: str | N
                        posted_min: float | None = None, posted_max: float | None = None,
                        link: str | None = None) -> dict:
     """Update a logged job: status (Saved, Applied, Screening, Interview, Offer, Rejected, Withdrawn),
-    notes, link, or posted pay if the user learns it later."""
+    link, or posted pay if the user learns it later. notes: added as a new dated note (never replaces)."""
     with db.connect() as conn:
         return tracker.update_application(conn, app_id, status, notes, posted_min, posted_max, link)
+
+
+@tool
+def add_note(app_id: int, text: str, by: NotesBy = "me") -> dict:
+    """Add a dated note to a logged job: contacts, referrals, recruiter calls, follow ups, fit notes.
+    Notes are only added, never overwritten. by='ai' only when you add a note on your own (allowed
+    only if preferences notes_by is 'ai'); such notes start with 'AI:'."""
+    if by == "ai" and S.prefs().get("notes_by", "me") != "ai":
+        raise ValueError("notes_by is 'me': add notes only when the user asks (use by='me').")
+    with db.connect() as conn:
+        return tracker.add_note(conn, app_id, text, by)
 
 
 @tool
@@ -297,21 +326,23 @@ def list_applications(status: Status | None = None, date_from: str | None = None
 
 @tool
 def daily_report(date: str | None = None, export_format: Format | None = None,
-                 folder: str | None = None) -> dict:
+                 folder: str | None = None, include_notes: bool = True) -> dict:
     """Report of all jobs logged on a day (default today), sorted by money left in year 1.
-    export_format 'md' or 'csv' also saves it (default folder Documents/Rolvi)."""
+    export_format 'md' or 'csv' also saves it (default folder Documents/Rolvi).
+    include_notes=false leaves job notes (and contacts' names) out of the saved file, for sharing."""
     with db.connect() as conn:
         rep = tracker.daily_report(conn, date)
         if export_format:
-            rep["export"] = tracker.export_daily(conn, date, export_format, folder)
+            rep["export"] = tracker.export_daily(conn, date, export_format, folder, include_notes)
         return rep
 
 
 @tool
-def export_applications(format: Format = "csv", folder: str | None = None) -> dict:
-    """Save the full tracker (every logged job, every column) as csv (Excel, Tableau) or md."""
+def export_applications(format: Format = "csv", folder: str | None = None, include_notes: bool = True) -> dict:
+    """Save the full tracker (every logged job, every column) as csv (Excel, Tableau) or md.
+    include_notes=false leaves job notes (and contacts' names) out, for sharing."""
     with db.connect() as conn:
-        return tracker.export_all(conn, format, folder)
+        return tracker.export_all(conn, format, folder, include_notes)
 
 
 @tool

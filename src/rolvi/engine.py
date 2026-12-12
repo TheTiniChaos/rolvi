@@ -33,14 +33,93 @@ def federal_tax(taxable: float, rates: list[float]) -> float:
     return tax
 
 
+def state_taxable(conn, state: str, gross: float, s: dict) -> float:
+    """Income the state taxes: pay minus the state's standard deduction and exemption."""
+    row = conn.execute("SELECT * FROM state_tax WHERE state=? ORDER BY floor LIMIT 1", (state,)).fetchone()
+    if not row or row["tax_type"] == "none":
+        return 0.0
+    exemption = s["il_exemption"] if state == "IL" else (row["exemption"] or 0)
+    return max(gross - (row["std_deduction"] or 0) - exemption, 0)
+
+
+def _local_place(conn, z: str | None) -> dict | None:
+    """The local tax place (NYC, a county, a city) a ZIP falls in, with its rows. None if no local tax."""
+    if not z:
+        return None
+    info = conn.execute("SELECT city, state, county_fips FROM zips WHERE zip=?", (str(z).zfill(5),)).fetchone()
+    if not info:
+        return None
+    rows = conn.execute("SELECT * FROM local_tax WHERE state=? ORDER BY place, floor", (info["state"],)).fetchall()
+    for r in rows:
+        keys = [k.strip().lower() for k in str(r["match"]).split(";")]
+        hit = ((r["match_by"] == "county" and info["county_fips"] and info["county_fips"].lower() in keys)
+               or (r["match_by"] == "city" and info["city"] and info["city"].lower() in keys))
+        if hit:
+            return {"place": r["place"], "approx": r["match_by"] == "city",
+                    "rows": [x for x in rows if x["place"] == r["place"]]}
+    return None
+
+
+def _local_rate_tax(rows, base: float, key: str) -> float:
+    """Marginal brackets, or one rate on all income when the place sets it by bracket (Frederick, MD)."""
+    br = [(r["floor"] or 0, r[key]) for r in rows if r[key] is not None]
+    if not br or base <= 0:
+        return 0.0
+    if rows[0]["whole_bracket"]:
+        return base * [rt for f, rt in br if base > f][-1]
+    tax = 0.0
+    for i, (floor, rate) in enumerate(br):
+        top = br[i + 1][0] if i + 1 < len(br) else float("inf")
+        if base > floor:
+            tax += (min(base, top) - floor) * rate
+    return tax
+
+
+def local_taxes(conn, wages: float, live_zip: str | None, work_zip: str | None = None,
+                office_days: float | None = None, st_taxable: float = 0.0, st_tax: float = 0.0) -> dict:
+    """City and county income taxes for where you live and where you work.
+    Work-city tax counts only office days (Philadelphia counts all days); the home city gives its credit."""
+    live = _local_place(conn, live_zip)
+    days = 5 if office_days is None else office_days
+    work = _local_place(conn, work_zip) if days > 0 else None
+    if work and live and work["place"] == live["place"]:
+        work = None
+    items, notes, work_tax, share = [], [], 0.0, 0.0
+    if work and work["rows"][0]["nonresident_rate"]:
+        w = work["rows"][0]
+        share = 1.0 if w["work_share"] == "all" else min(days, 5) / 5
+        work_tax = _local_rate_tax(work["rows"], max(wages - (w["exemption"] or 0), 0), "nonresident_rate") * share
+        items.append({"place": work["place"], "as": "work", "tax": round(work_tax)})
+        notes.append(f"{work['place']} (work): {w['notes']}" if w["notes"] else f"{work['place']} (work)")
+    if live:
+        r0 = live["rows"][0]
+        base = {"wages": max(wages - (r0["exemption"] or 0), 0), "state_taxable": st_taxable,
+                "state_tax": st_tax}[r0["base"]]
+        tax = _local_rate_tax(live["rows"], base, "resident_rate")
+        credit = min(work_tax, (r0["credit_limit"] or 0) * wages * share) if r0["credit_limit"] else 0.0
+        items.append({"place": live["place"], "as": "home", "tax": round(max(tax - credit, 0)),
+                      **({"credit_for_work_city": round(credit)} if credit else {})})
+        notes.append(f"{live['place']} (home): {r0['notes']}" if r0["notes"] else f"{live['place']} (home)")
+    approx = [p["place"] for p in (live, work) if p and p["approx"]]
+    if approx:
+        notes.append(f"approx: {', '.join(approx)} matched by the ZIP's city name; a ZIP can cross city lines")
+    total = sum(i["tax"] for i in items)
+    years = sorted({p["rows"][0]["tax_year"] for p in (live, work) if p})
+    return {"total": total, "items": items, "notes": "; ".join(notes),
+            "rules_year": years[-1] if years else None,
+            "sources": sorted({p["rows"][0]["source"] for p in (live, work) if p})}
+
+
 def state_income_tax(conn, state: str, gross: float, s: dict) -> tuple[float, str]:
-    """State tax for a single filer from the state_tax table. Returns (tax, notes)."""
+    """State tax for a single filer from the state_tax table. Returns (tax, notes); notes name the rules' year."""
     rows = conn.execute("SELECT * FROM state_tax WHERE state=? ORDER BY floor", (state,)).fetchall()
     if not rows:
         raise ValueError(f"'{state}' is not a US state we have tax data for (use the 2 letter code, e.g. IA).")
     first = rows[0]
+    year = f"{first['tax_year']} rules" if first["tax_year"] else ""
+    note = "; ".join(x for x in (year, first["notes"] or "") if x)
     if first["tax_type"] == "none":
-        return 0.0, first["notes"] or ""
+        return 0.0, note
     std, exemption = first["std_deduction"] or 0, first["exemption"] or 0
     brackets = [(r["floor"], r["rate"]) for r in rows]
     if state == "IL":  # user can change these in settings
@@ -53,17 +132,19 @@ def state_income_tax(conn, state: str, gross: float, s: dict) -> tuple[float, st
         top = brackets[i + 1][0] if i + 1 < len(brackets) else float("inf")
         if taxable > floor:
             tax += (min(taxable, top) - floor) * rate
-    return tax, first["notes"] or ""
+    return tax, note
 
 
 def take_home(salary: float, state: str, other_income: float = 0.0, s: dict | None = None,
-              conn=None) -> dict:
-    """Yearly pay after federal, state and FICA. Single filer, standard deduction. All 50 states + DC."""
+              conn=None, live_zip: str | None = None, work_zip: str | None = None,
+              office_days: float | None = None) -> dict:
+    """Yearly pay after federal, state, local and FICA. Single filer, standard deduction. All 50 states + DC.
+    Local (city and county) taxes need live_zip; work_zip and office_days add the work-city tax."""
     s = _s(s)
     if conn is None:
         from . import db
         with db.connect() as c:
-            return take_home(salary, state, other_income, s, c)
+            return take_home(salary, state, other_income, s, c, live_zip, work_zip, office_days)
     state = state.upper()
     gross = salary + other_income
     fed_taxable = max(gross - s["federal_standard_deduction"], 0)
@@ -72,21 +153,32 @@ def take_home(salary: float, state: str, other_income: float = 0.0, s: dict | No
     medicare = salary * s["medicare_rate"] + \
         max(salary - C.ADDITIONAL_MEDICARE_THRESHOLD, 0) * s.get("additional_medicare_rate", 0.009)
     st_tax, st_note = state_income_tax(conn, state, gross, s)
-    total = fed + ss + medicare + st_tax
+    local = (local_taxes(conn, salary, live_zip, work_zip, office_days, state_taxable(conn, state, gross, s), st_tax)
+             if live_zip else None)
+    loc = local["total"] if local else 0
+    total = fed + ss + medicare + st_tax + loc
     net = gross - total
-    notes = f"{C.TAX_YEAR} rules, single filer, standard deduction, taxed by home state. Local taxes not included."
+    notes = f"Federal {C.TAX_YEAR} rules, single filer, standard deduction, taxed by home state."
     if st_note:
         notes += f" {state}: {st_note}."
+    if not local:
+        notes += " Local taxes not included (give a ZIP to add them)."
+    elif local["items"]:
+        notes += f" Local taxes ({local['rules_year']} rules): {local['notes']}."
+    else:
+        notes += " No city or county income tax found for these ZIPs."
     return {
         "gross": round(gross),
         "total_tax": round(total),
         "take_home_yearly": round(net),
         "take_home_monthly": round(net / 12),
         "effective_tax_rate": round(total / gross, 3) if gross else 0,
-        "breakdown": {"federal": round(fed), "state": round(st_tax), "fica": round(ss + medicare)},
-        "federal_tax": round(fed), "state_tax": round(st_tax), "fica": round(ss + medicare),
+        "breakdown": {"federal": round(fed), "state": round(st_tax), "local": round(loc), "fica": round(ss + medicare)},
+        "federal_tax": round(fed), "state_tax": round(st_tax), "local_tax": round(loc), "fica": round(ss + medicare),
+        **({"local_items": local["items"]} if local and local["items"] else {}),
         "notes": notes,
-        "sources": C.src("irs_tax", "state_tax", "ssa"),
+        "sources": C.src("irs_tax", "state_tax", "ssa") + (
+            [{"name": "City and county tax offices", "url": u} for u in local["sources"]] if local else []),
     }
 
 
@@ -130,7 +222,8 @@ def living_costs(conn, z: str, household: int = 1, extras_monthly: float = 0.0) 
     par = (conn.execute("SELECT index_value FROM price_parity WHERE metro=?", (info["metro"],)).fetchone()
            or conn.execute("SELECT index_value FROM price_parity WHERE metro=?", (info["state"],)).fetchone())
     adj = par["index_value"] if par else 1.0
-    estimate = conn.execute("SELECT count(*) FROM national_costs WHERE source='ESTIMATE'").fetchone()[0]
+    estimate = conn.execute("SELECT count(*) FROM national_costs WHERE source IN ('ESTIMATE', 'SAMPLE') "
+                            "AND category != 'rent_us_avg'").fetchone()[0]
     hf = C.household_factor(household)
     out = {"rent": round(rent["monthly_rent"])}
     for row in conn.execute("SELECT category, monthly_single FROM national_costs WHERE category != 'rent_us_avg'"):
@@ -142,8 +235,10 @@ def living_costs(conn, z: str, household: int = 1, extras_monthly: float = 0.0) 
         "zip": info["zip"], "place": f"{info['city']}, {info['state']}",
         "household": household, "bedrooms": br, "price_level": adj,
         "monthly": out,
-        "notes": ("Rent: ZIP level. Food, utilities, transport, healthcare: national average x local price "
-                  "level" + (" (rough estimates; official sources pending)." if estimate else " (estimate).")),
+        "notes": ("Rent: ZIP level. Food, utilities, transport, healthcare: national average for one person x "
+                  "local price level" + (" (rough estimates)." if estimate else
+                  ". Food = half the meals cooked at home (USDA Low-Cost plan) + eating out (BLS, working singles). "
+                  "Transport leaves out the commute, which is its own line.")),
         "sources": _data_source(rent["source"], "hud_rent", "bea_rpp", "usda_food", "bls_ce"),
     }
 
@@ -244,36 +339,65 @@ def _sources_from(rows, *real_keys):
     return [C.SAMPLE_SOURCE] if tags == {"SAMPLE"} else C.src(*real_keys)
 
 
-MIN_RECORDS = 3
+MIN_RECORDS = 3        # below this a number is flagged LOW DATA
+CITY_MIN_RECORDS = 10  # a city alone is used only with this many filings, else its metro area
 
 
-def market_pay(conn, title: str, state: str, city: str | None = None) -> dict:
-    """Market pay for the last 3 years of filings. Tries the full title, then its core (last 2 words).
-    City level when it has 3+ cases, else state level."""
+def metro_for(conn, state: str, city: str | None = None, zip_code: str | None = None) -> tuple | None:
+    """(cbsa_code, cbsa_title) for a ZIP, or for a city through its most common county. None if not in a metro."""
+    fips = None
+    if zip_code:
+        r = conn.execute("SELECT county_fips FROM zips WHERE zip=?", (str(zip_code).zfill(5),)).fetchone()
+        fips = r[0] if r else None
+    if not fips and city:
+        r = conn.execute("SELECT county_fips, count(*) n FROM zips WHERE state=? AND lower(city)=? "
+                         "AND county_fips IS NOT NULL GROUP BY county_fips ORDER BY n DESC LIMIT 1",
+                         (state.upper(), city.lower())).fetchone()
+        fips = r[0] if r else None
+    if not fips:
+        return None
+    r = conn.execute("SELECT cbsa_code, cbsa_title FROM metros WHERE county_fips=?", (fips,)).fetchone()
+    return (r[0], r[1]) if r else None
+
+
+def _pay_result(title, t, scope, row, conn) -> dict:
+    low = row["records"] < MIN_RECORDS
+    years = (f" ({row['from_year']}-{row['to_year']})" if row["from_year"] != row["to_year"]
+             else f" ({row['to_year']})")
+    return {
+        "title": title, "matched_as": t, "scope": scope, "records": row["records"],
+        "p25": round(row["p25"]), "median": round(row["median"]), "p75": round(row["p75"]),
+        "confidence": "low" if low else "ok", "years": years.strip(" ()"),
+        "summary": f"{title}, {scope}: median ${round(row['median']):,} ({row['records']} filings)",
+        "notes": (f"LOW DATA: only {row['records']} record(s), use with care. " if low else "")
+                 + f"From DOL LCA filings{years}: sponsored jobs only, leans to larger employers.",
+        "sources": [C.SAMPLE_SOURCE] if row["source"] == "SAMPLE" else C.src("dol_lca"),
+    }
+
+
+def market_pay(conn, title: str, state: str, city: str | None = None, zip_code: str | None = None) -> dict:
+    """Market pay for the last 3 years of filings. One number, from the narrowest area with enough data:
+    the city (10+ filings), else its metro area, else the state. Tries the full title, then its core."""
     full = normalize_title(title) or ""
     words = full.split()
     tries = [full] + ([" ".join(words[-2:])] if len(words) > 2 else [])
     st = state.upper()
+    metro = metro_for(conn, st, city, zip_code) if (city or zip_code) else None
     for t in tries:
-        row = None
         if city:
             row = conn.execute("SELECT * FROM market_pay_recent WHERE title_norm=? AND state=? AND lower(city)=? "
-                               "AND records >= ?", (t, st, city.lower(), MIN_RECORDS)).fetchone()
-        scope = f"{city}, {st}" if row else st
-        row = row or conn.execute("SELECT * FROM market_pay_recent WHERE title_norm=? AND state=? "
-                                  "AND coalesce(city, '') = ''", (t, st)).fetchone()
+                               "AND records >= ?", (t, st, city.lower(), CITY_MIN_RECORDS)).fetchone()
+            if row:
+                return _pay_result(title, t, f"{city}, {st}", row, conn)
+        if metro:
+            row = conn.execute("SELECT * FROM market_pay_metro WHERE title_norm=? AND cbsa_code=? AND records >= ?",
+                               (t, metro[0], MIN_RECORDS)).fetchone()
+            if row:
+                return _pay_result(title, t, f"{metro[1]} metro", row, conn)
+        row = conn.execute("SELECT * FROM market_pay_recent WHERE title_norm=? AND state=? "
+                           "AND coalesce(city, '') = ''", (t, st)).fetchone()
         if row:
-            low = row["records"] < MIN_RECORDS
-            years = (f" ({row['from_year']}-{row['to_year']})" if row["from_year"] != row["to_year"]
-                     else f" ({row['to_year']})")
-            return {
-                "title": title, "matched_as": t, "scope": scope, "records": row["records"],
-                "p25": round(row["p25"]), "median": round(row["median"]), "p75": round(row["p75"]),
-                "confidence": "low" if low else "ok", "years": years.strip(" ()"),
-                "notes": (f"LOW DATA: only {row['records']} record(s), use with care. " if low else "")
-                         + f"From DOL LCA filings{years}: sponsored jobs only, leans to larger employers.",
-                "sources": [C.SAMPLE_SOURCE] if row["source"] == "SAMPLE" else C.src("dol_lca"),
-            }
+            return _pay_result(title, t, st, row, conn)
     return {"title": title, "matched_as": full, "scope": st, "records": 0,
             "notes": "No records found.", "sources": []}
 
@@ -385,47 +509,154 @@ def _scenarios(conn, offer: dict, current_zip: str, household: int, s: dict) -> 
     ]
 
 
+ASSUMED_OFFICE_DAYS = 2           # hybrid, when neither the post nor the user says
+CHECK_DAYS = [2, 3, 4, 5]          # schedules tried to find the tipping point
+
+
+def parse_office_days(v) -> tuple:
+    """('fixed', d) | ('range', lo, hi) | ('unknown',). Takes 3, '3', '2-3', '2 to 3', None or ''."""
+    if v is None or (isinstance(v, str) and not v.strip()):
+        return ("unknown",)
+    if isinstance(v, (int, float)):
+        d = float(v)
+    else:
+        nums = [float(x) for x in re.findall(r"\d+(?:\.\d+)?", str(v))]
+        if not nums:
+            raise ValueError(f"office_days '{v}' is not a number of days (e.g. 3, or 2-3)")
+        if len(nums) >= 2:
+            lo, hi = sorted(nums[:2])
+            if lo < 0 or hi > 7:
+                raise ValueError("office_days must be between 0 and 7")
+            return ("fixed", lo) if lo == hi else ("range", lo, hi)
+        d = nums[0]
+    if d < 0 or d > 7:
+        raise ValueError("office_days must be between 0 and 7")
+    return ("fixed", d)
+
+
+def _days_for(kind: tuple, d: float) -> float:
+    if kind[0] == "fixed":
+        return kind[1]
+    if kind[0] == "range":
+        return min(max(d, kind[1]), kind[2])
+    return d
+
+
+def _fmt_days(d: float) -> str:
+    return f"{d:g} day" + ("" if d == 1 else "s")
+
+
+def office_days_check(conn, offers: list[dict], kinds: list[tuple], current_zip: str, years: int,
+                      household: int, extras_monthly: float, s: dict) -> dict | None:
+    """Money left over at each office schedule that is not known for sure, and where the winner flips."""
+    if len(offers) < 2 or all(k[0] == "fixed" for k in kinds):
+        return None
+    days = set()
+    for k in kinds:
+        if k[0] == "range":
+            days |= {k[1], k[2]} | {float(d) for d in range(int(k[1]) + 1, int(k[2]) + (k[2] % 1 == 0))}
+        elif k[0] == "unknown":
+            days |= {float(d) for d in CHECK_DAYS}
+    names = [o.get("company") or f"Offer {i + 1}" for i, o in enumerate(offers)]
+    table = []
+    for d in sorted(days):
+        row = {"office_days": d}
+        for o, k, name in zip(offers, kinds, names):
+            oo = dict(o, office_days=_days_for(k, d))
+            best = max(_offer_rows(conn, oo, current_zip, years, household, extras_monthly, s)[0],
+                       key=lambda r: r["years"][-1]["cumulative"])
+            row[name] = best["years"][-1]["cumulative"]
+            row[f"{name} plan"] = best["plan"]
+        ranked = sorted(names, key=lambda n: row[n], reverse=True)
+        row["winner"], row["ahead_by"] = ranked[0], row[ranked[0]] - row[ranked[1]]
+        table.append(row)
+    flips = [b for a, b in zip(table, table[1:]) if a["winner"] != b["winner"]]
+    first = table[0]
+    lo, hi = _fmt_days(table[0]["office_days"]), _fmt_days(table[-1]["office_days"])
+    if not flips:
+        line = f"{first['winner']} wins at every schedule checked ({lo} to {hi} a week)."
+    else:
+        f = flips[0]
+        line = (f"At {_fmt_days(first['office_days'])} a week {first['winner']} wins by ${first['ahead_by']:,}. "
+                f"From {_fmt_days(f['office_days'])} a week, {f['winner']} wins.")
+        if len(flips) > 1:
+            line += " (The winner changes more than once: see the table.)"
+    plan_switch = [f"{n}: best plan changes to '{b[n + ' plan']}' from {_fmt_days(b['office_days'])}"
+                   for n in names for a, b in zip(table, table[1:]) if a[n + " plan"] != b[n + " plan"]]
+    return {"tipping_point": line, "plan_changes": plan_switch, "table": table,
+            "note": f"Money left over after {years} year(s) at each office schedule. "
+                    "Offers with a known schedule stay fixed."}
+
+
+def _offer_rows(conn, o: dict, current_zip: str, years: int, household: int, extras_monthly: float,
+                s: dict) -> tuple[list[dict], bool]:
+    inflation = s["inflation"]
+    rows, data_sample = [], False
+    office = zip_info(conn, o["office_zip"])
+    mp = (market_pay(conn, o["title"], office["state"], office["city"], office.get("zip"))
+          if o.get("title") else None)
+    for sc in _scenarios(conn, o, current_zip, household, s):
+        home = zip_info(conn, sc["home_zip"])
+        lc = living_costs(conn, sc["home_zip"], household, extras_monthly)
+        data_sample |= lc["sources"] == [C.SAMPLE_SOURCE]
+        living = lc["monthly"]
+        raise_pct = o.get("raise_pct", 0.0)
+        other = o.get("other_income", 0.0)
+        per_year, cum = [], 0
+        for y in range(1, years + 1):
+            salary = o["salary"] * (1 + raise_pct) ** (y - 1)
+            days = 0 if sc["plan"] == "remote" else o.get("office_days", 5)
+            th = take_home(salary, home["state"], other, s, conn, sc["home_zip"], o["office_zip"], days)
+            grow = (1 + inflation) ** (y - 1)
+            cost = living["total_monthly"] * 12 * grow + sc["commute"] * grow
+            move = sc["move"] if y == 1 else 0
+            left = th["take_home_yearly"] - cost - move
+            cum += left
+            per_year.append({"year": y, "salary": round(salary), "take_home": th["take_home_yearly"],
+                             "living": round(living["total_monthly"] * 12 * grow),
+                             "commute": round(sc["commute"] * grow), "moving": round(move),
+                             "left_over": round(left), "cumulative": round(cum)})
+        row = {
+            "option": f"{o.get('company', 'Offer')} ({sc['plan']})",
+            "company": o.get("company"), "plan": sc["plan"],
+            "home": f"{home['city']}, {home['state']}",
+            "salary": o["salary"], "office_days": o.get("office_days"),
+            "living_monthly": living, "years": per_year,
+        }
+        if mp and mp.get("records"):
+            row["market"] = {"median": mp["median"], "scope": mp["scope"], "records": mp["records"],
+                             "gap_pct": round((o["salary"] - mp["median"]) / mp["median"] * 100, 1)}
+        rows.append(row)
+    return rows, data_sample
+
+
 def compare_offers(conn, offers: list[dict], current_zip: str, years: int = C.DEFAULT_YEARS,
                    household: int = 1, extras_monthly: float = 0.0,
                    overrides: dict | None = None) -> dict:
-    """Side by side money left over for each offer (and each plan when the office is far)."""
+    """Side by side money left over for each offer (and each plan when the office is far).
+    office_days per offer: a number, a range from the post ('2-3'), 0 for remote, or empty if unknown
+    (assumed 2, and the tipping point is checked from 2 to 5)."""
     s, custom = S.resolve(overrides)
     inflation = s["inflation"]
-    rows, data_sample, states = [], False, set()
-    for o in offers:
-        office = zip_info(conn, o["office_zip"])
-        mp = market_pay(conn, o["title"], office["state"], office["city"]) if o.get("title") else None
-        for sc in _scenarios(conn, o, current_zip, household, s):
-            home = zip_info(conn, sc["home_zip"])
-            states.add(home["state"])
-            lc = living_costs(conn, sc["home_zip"], household, extras_monthly)
-            data_sample |= lc["sources"] == [C.SAMPLE_SOURCE]
-            living = lc["monthly"]
-            raise_pct = o.get("raise_pct", 0.0)
-            other = o.get("other_income", 0.0)
-            per_year, cum = [], 0
-            for y in range(1, years + 1):
-                salary = o["salary"] * (1 + raise_pct) ** (y - 1)
-                th = take_home(salary, home["state"], other, s, conn)
-                grow = (1 + inflation) ** (y - 1)
-                cost = living["total_monthly"] * 12 * grow + sc["commute"] * grow
-                move = sc["move"] if y == 1 else 0
-                left = th["take_home_yearly"] - cost - move
-                cum += left
-                per_year.append({"year": y, "salary": round(salary), "take_home": th["take_home_yearly"],
-                                 "living": round(living["total_monthly"] * 12 * grow),
-                                 "commute": round(sc["commute"] * grow), "moving": round(move),
-                                 "left_over": round(left), "cumulative": round(cum)})
-            row = {
-                "option": f"{o.get('company', 'Offer')} ({sc['plan']})",
-                "company": o.get("company"), "plan": sc["plan"],
-                "home": f"{home['city']}, {home['state']}",
-                "salary": o["salary"], "living_monthly": living, "years": per_year,
-            }
-            if mp and mp.get("records"):
-                row["market"] = {"median": mp["median"], "scope": mp["scope"], "records": mp["records"],
-                                 "gap_pct": round((o["salary"] - mp["median"]) / mp["median"] * 100, 1)}
-            rows.append(row)
+    kinds = [parse_office_days(o.get("office_days")) for o in offers]
+    assumptions = []
+    main = []
+    for o, k in zip(offers, kinds):
+        if k[0] == "unknown":
+            assumptions.append(f"{o.get('company', 'Offer')}: office days not given, assumed "
+                               f"{ASSUMED_OFFICE_DAYS} a week.")
+            main.append(dict(o, office_days=ASSUMED_OFFICE_DAYS))
+        elif k[0] == "range":
+            assumptions.append(f"{o.get('company', 'Offer')}: {k[1]:g}-{k[2]:g} office days; main table uses "
+                               f"{k[1]:g}, the tipping point checks both.")
+            main.append(dict(o, office_days=k[1]))
+        else:
+            main.append(dict(o, office_days=k[1]))
+    rows, data_sample = [], False
+    for o in main:
+        r, sample = _offer_rows(conn, o, current_zip, years, household, extras_monthly, s)
+        rows += r
+        data_sample |= sample
 
     base = [r for r in rows if r["plan"] != "move"]
     best_base = max(base, key=lambda r: r["years"][0]["left_over"]) if base else None
@@ -454,6 +685,9 @@ def compare_offers(conn, offers: list[dict], current_zip: str, years: int = C.DE
         "options": rows,
         "bottom_line": f"Most money left after {years} year(s): {best['option']} "
                        f"(${best['years'][-1]['cumulative']:,}).",
+        "assumptions": assumptions or None,
+        "office_days_check": office_days_check(conn, offers, kinds, current_zip, years, household,
+                                               extras_monthly, s),
         "notes": C.DISCLAIMER + " Living costs grow with inflation; salary grows only by the raise you give.",
         "sources": sources,
     }

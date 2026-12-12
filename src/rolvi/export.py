@@ -6,6 +6,15 @@ from datetime import datetime
 from pathlib import Path
 
 
+def unique_path(path: Path) -> Path:
+    """Never overwrite an earlier export saved in the same second: add _2, _3..."""
+    n, new = 2, path
+    while new.exists():
+        new = path.with_name(f"{path.stem}_{n}{path.suffix}")
+        n += 1
+    return new
+
+
 def safe_folder(folder: str | None) -> Path:
     """Exports only go inside the user's home folder (Documents, Desktop, OneDrive...)."""
     if not folder:
@@ -93,7 +102,7 @@ def save(r: dict, fmt: str = "md", folder: str | None = None) -> dict:
     content = to_markdown(r) if fmt == "md" else to_csv(r)
     out_dir = safe_folder(folder)
     out_dir.mkdir(parents=True, exist_ok=True)
-    path = out_dir / f"rolvi_compare_{datetime.now():%Y%m%d_%H%M%S}.{fmt}"
+    path = unique_path(out_dir / f"rolvi_compare_{datetime.now():%Y%m%d_%H%M%S}.{fmt}")
     write_file(path, content)
     return {"saved_to": str(path), "format": fmt, "content": content,
             "next_step": f"Tell the user the file was saved to this full path: {path}"}

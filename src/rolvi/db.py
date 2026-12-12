@@ -43,6 +43,15 @@ CREATE TABLE IF NOT EXISTS state_tax (
 CREATE TABLE IF NOT EXISTS market_pay_recent (
     title_norm TEXT, state TEXT, city TEXT, records INTEGER, p25 REAL, median REAL, p75 REAL,
     from_year INTEGER, to_year INTEGER, source TEXT);
+CREATE TABLE IF NOT EXISTS local_tax (
+    place TEXT, state TEXT, match_by TEXT, match TEXT, base TEXT, floor REAL, resident_rate REAL,
+    nonresident_rate REAL, credit_limit REAL, exemption REAL, whole_bracket INTEGER, work_share TEXT,
+    tax_year INTEGER, notes TEXT, source TEXT);
+CREATE TABLE IF NOT EXISTS market_pay_metro (
+    title_norm TEXT, cbsa_code TEXT, cbsa_title TEXT, records INTEGER, p25 REAL, median REAL, p75 REAL,
+    from_year INTEGER, to_year INTEGER, source TEXT);
+CREATE TABLE IF NOT EXISTS metros (
+    cbsa_code TEXT, cbsa_title TEXT, area_type TEXT, county_fips TEXT, county TEXT, state TEXT);
 CREATE TABLE IF NOT EXISTS market_pay_history (
     title_norm TEXT, state TEXT, city TEXT, year INTEGER, records INTEGER, p25 REAL, median REAL, p75 REAL);
 CREATE TABLE IF NOT EXISTS layoffs_yearly (
@@ -52,8 +61,11 @@ CREATE TABLE IF NOT EXISTS layoff_coverage (
     state TEXT PRIMARY KEY, notices INTEGER, dated_notices INTEGER, first_year INTEGER, last_year INTEGER);
 CREATE INDEX IF NOT EXISTS idx_visa_employer ON visa_sponsors(employer);
 CREATE INDEX IF NOT EXISTS idx_market_recent ON market_pay_recent(title_norm, state, city);
+CREATE INDEX IF NOT EXISTS idx_market_metro ON market_pay_metro(title_norm, cbsa_code);
+CREATE INDEX IF NOT EXISTS idx_metros_county ON metros(county_fips);
 CREATE INDEX IF NOT EXISTS idx_layoffs_yearly ON layoffs_yearly(employer);
 CREATE INDEX IF NOT EXISTS idx_state_tax ON state_tax(state);
+CREATE INDEX IF NOT EXISTS idx_local_tax ON local_tax(state);
 CREATE INDEX IF NOT EXISTS idx_wages_title ON wages(title, state);
 CREATE INDEX IF NOT EXISTS idx_wages_employer ON wages(employer);
 CREATE INDEX IF NOT EXISTS idx_layoffs_employer ON layoffs(employer);
@@ -180,14 +192,17 @@ REAL_TABLES = {
     "visa_sponsors": ("visa_sponsors", {}, {"source": "USCIS"}),
     "market_pay_recent": ("market_pay_recent", {}, {"source": "DOL LCA"}),
     "market_pay_history": ("market_pay_history", {}, {}),
+    "market_pay_metro": ("market_pay_metro", {}, {"source": "DOL LCA"}),
+    "metros": ("metros", {}, {}),
     "layoffs_yearly": ("layoffs_yearly", {}, {"source": "WARN"}),
     "layoff_coverage": ("layoff_coverage", {}, {}),
     "countries": ("countries", {"year": "as_of"}, {"source": "World Bank"}),
     "fx_rates": ("fx_rates", {}, {"source": "ECB"}),
     "state_tax": ("state_tax", {}, {}),
+    "local_tax": ("local_tax", {}, {}),
 }
 DATA_TABLES = ["zips", "rents", "price_parity", "national_costs", "wages", "layoffs", "visa_sponsors",
-               "market_pay_recent", "market_pay_history", "layoffs_yearly", "layoff_coverage", "countries",
+               "market_pay_recent", "market_pay_history", "market_pay_metro", "metros", "layoffs_yearly", "layoff_coverage", "countries",
                "fx_rates"]
 
 
@@ -223,14 +238,17 @@ def connect(path: Path | None = None) -> sqlite3.Connection:
     else:
         if _meta(conn, "sample_version") != SAMPLE_VERSION or data_version(conn) != "sample":
             load_sample(conn)
-        # State taxes work in every mode: from the data if it has them, else the copy inside the code
-        if m and "state_tax" in m["tables"]:
+    # Taxes work in every mode: from the data if it has them, else the copy inside the code
+    for name, builtin in BUILTIN.items():
+        if m and name in m["tables"]:
+            if real:
+                continue                      # load_real already loaded it
             key, path = m["built_at"], None
         else:
-            key, path = f"builtin-{BUILTIN_STATE_TAX.stat().st_mtime_ns}", BUILTIN_STATE_TAX
-        if _meta(conn, "state_tax_built_at") != key:
-            _load_file(conn, "state_tax", m or {}, path)
-            _set_meta(conn, "state_tax_built_at", key)
+            key, path = f"builtin-{builtin.stat().st_mtime_ns}", builtin
+        if _meta(conn, f"{name}_built_at") != key:
+            _load_file(conn, name, m or {}, path)
+            _set_meta(conn, f"{name}_built_at", key)
             conn.commit()
     return conn
 
@@ -245,6 +263,8 @@ def _set_meta(conn, key, value):
 
 
 BUILTIN_STATE_TAX = Path(__file__).resolve().parent / "builtin" / "state_tax.csv.gz"
+BUILTIN = {"state_tax": BUILTIN_STATE_TAX,
+           "local_tax": Path(__file__).resolve().parent / "builtin" / "local_tax.csv.gz"}
 
 
 def _load_file(conn, name: str, m: dict, path: Path | None = None) -> int:
@@ -335,7 +355,7 @@ def load_sample(conn: sqlite3.Connection) -> None:
         conn.execute("INSERT INTO fx_rates VALUES (?,?,?,?)", (cur, rate, S, ASOF))
     _set_meta(conn, "data_version", "sample")
     _set_meta(conn, "sample_version", SAMPLE_VERSION)
-    conn.execute("DELETE FROM meta WHERE key IN ('real_built_at', 'state_tax_built_at')")
+    conn.execute("DELETE FROM meta WHERE key IN ('real_built_at', 'state_tax_built_at', 'local_tax_built_at')")
     conn.commit()
 
 
